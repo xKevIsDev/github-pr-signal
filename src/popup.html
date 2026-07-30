@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GitHub PR Signal</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <h1>PR Signal</h1>
+      <p>Clean PR noise. Keep deploy + Greptile visible.</p>
+    </header>
+
+    <label class="row">
+      <span>Enabled</span>
+      <input id="enabled" type="checkbox" />
+    </label>
+    <label class="row">
+      <span>Hide deploy comments</span>
+      <input id="hideDeployComments" type="checkbox" />
+    </label>
+    <label class="row">
+      <span>Show sticky bar</span>
+      <input id="showStickyBar" type="checkbox" />
+    </label>
+
+    <footer>
+      <button id="openOptions" type="button">Configure bots & patterns</button>
+    </footer>
+
+    <script src="defaults.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

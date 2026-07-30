@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GitHub PR Signal settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main>
+      <h1>GitHub PR Signal</h1>
+      <p class="lede">
+        Tune which bots get hidden, which URLs count as deploy previews, and which accounts are treated as Greptile.
+      </p>
+
+      <section>
+        <label for="deployBotLogins">Deploy bot logins (one per line)</label>
+        <textarea id="deployBotLogins" rows="12" spellcheck="false"></textarea>
+      </section>
+
+      <section>
+        <label for="deployUrlPatterns">Deploy URL patterns (one per line)</label>
+        <textarea id="deployUrlPatterns" rows="10" spellcheck="false"></textarea>
+      </section>
+
+      <section>
+        <label for="greptileLogins">Greptile logins (one per line)</label>
+        <textarea id="greptileLogins" rows="6" spellcheck="false"></textarea>
+      </section>
+
+      <div class="actions">
+        <button id="save" type="button">Save</button>
+        <button id="reset" type="button" class="secondary">Reset defaults</button>
+        <span id="status" aria-live="polite"></span>
+      </div>
+    </main>
+
+    <script src="defaults.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>
