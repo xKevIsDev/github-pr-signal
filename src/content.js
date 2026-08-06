@@ -1,26 +1,62 @@
 (() => {
   const SHELL_ID = 'prs-shell';
-  const ROOT_ID = 'prs-sticky-bar';
-  const SENTINEL_ID = 'prs-sentinel';
-  const SPACER_ID = 'prs-spacer';
+  const DOCK_ID = 'prs-dock';
+  const PINNED_ID = 'prs-pinned';
+  const PINNED_BAR_ID = 'prs-pinned-bar';
   const HIDDEN_CLASS = 'prs-hidden-deploy';
   const MARK = 'data-prs-processed';
+
+  /** Ids used by older versions of the extension, removed on boot. */
+  const LEGACY_IDS = ['prs-sticky-bar', 'prs-sentinel', 'prs-spacer'];
+
+  /** Reveal is asymmetric so the bar cannot flicker on the threshold pixel. */
+  const REVEAL_AT = 1;
+  const HIDE_AT = 12;
+
+  /** How far from the viewport top an element still counts as pinned. */
+  const STICK_SLACK = 12;
+
+  /** Sanity ceiling for the combined height of GitHub's pinned header stack. */
+  const MAX_HEADER_HEIGHT = 240;
 
   /** @type {typeof globalThis.PRS_DEFAULTS} */
   let settings = { ...globalThis.PRS_DEFAULTS };
   let showHidden = false;
   let expanded = false;
-  let isStuck = false;
-  let observer = null;
-  let stuckObserver = null;
-  let scheduled = false;
+  let revealed = false;
+  let mutationObserver = null;
+  let dockResizeObserver = null;
+  let headerAttrObserver = null;
+  let layoutFrame = 0;
+  let applyTimer = 0;
+  let applyDelay = Infinity;
   let lastSignature = '';
-  /** @type {{ deployUrl: string|null, greptile: object|null, hiddenCount: number } | null} */
+  let lastUrl = location.href;
+  let lastTop = -1;
+  let lastPadLeft = -1;
+  let lastPadRight = -1;
+  /** Whether anything has been mounted or hidden that teardown must undo. */
+  let hasSideEffects = false;
+  /** @type {Element[]} */
+  let headerCandidates = [];
+  let headerCandidatesStale = true;
+  let headerRefreshForced = false;
+  let headerCandidatesAt = 0;
+  /** @type {{ deployUrl: string|null, greptile: object|null, deployCount: number } | null} */
   let lastResult = null;
+  /** @type {WeakMap<Element, { version: number, login: string, text: string, urls: string[] }>} */
+  const commentCache = new WeakMap();
+
+  /**
+   * The Conversation tab is the bare PR path — every other tab (files,
+   * commits, checks, and anything GitHub adds later) appends a segment. Matched
+   * as an allowlist so a new tab never inherits the bar, and anchored so a repo
+   * actually named "files" or "checks" is not mistaken for one.
+   */
+  const PR_CONVERSATION_PATH = /^\/[^/]+\/[^/]+\/pull\/\d+\/?$/;
 
   function isPrConversationPage() {
-    const path = location.pathname;
-    return /^\/[^/]+\/[^/]+\/pull\/\d+/.test(path) && !/\/(files|commits|checks)(\/|$)/.test(path);
+    return PR_CONVERSATION_PATH.test(location.pathname);
   }
 
   function normalizeLogin(login) {
@@ -121,6 +157,26 @@
     return [...node.querySelectorAll('a[href^="http"]')]
       .map((a) => a.href)
       .filter(Boolean);
+  }
+
+  /**
+   * innerText forces layout, so each comment is read once and reused until its
+   * text length changes (edits, lazy-loaded bodies).
+   */
+  function readComment(node) {
+    const version = (node.textContent || '').length;
+    const cached = commentCache.get(node);
+    if (cached && cached.version === version) return cached;
+
+    const text = extractCommentText(node);
+    const entry = {
+      version,
+      login: extractLogin(node),
+      text,
+      urls: extractUrls(text, collectHrefs(node)),
+    };
+    commentCache.set(node, entry);
+    return entry;
   }
 
   function scoreDeployUrl(url) {
@@ -225,196 +281,362 @@
     return summary;
   }
 
-  /** Bottom Y of GitHub's global header — never cover it. */
-  function headerOffset() {
-    const selectors = [
-      '.AppHeader-globalBar',
-      '.AppHeader',
-      'header.AppHeader',
-      '[data-testid="global-bar"]',
-      'header[role="banner"]',
-      '.js-header-wrapper',
-      '#repository-container-header',
-    ];
-
-    let best = 0;
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      // Prefer elements stuck to the top of the viewport.
-      if (rect.height >= 32 && rect.top <= 8 && rect.bottom > best) {
-        best = rect.bottom;
-      }
-    }
-
-    if (best > 0) return Math.round(best);
-
-    // Fallback if DOM selectors drift — typical GH header height.
-    return 64;
-  }
-
-  function getBar() {
-    return document.getElementById(ROOT_ID);
-  }
+  /* ---------------------------------------------------------------- layout */
 
   function getShell() {
     return document.getElementById(SHELL_ID);
   }
 
-  function measureDockRect() {
-    const shell = getShell();
-    const spacer = document.getElementById(SPACER_ID);
-    const bar = getBar();
-    const source = spacer?.offsetParent ? spacer : shell;
-    if (!source) return null;
-
-    // Prefer the shell/spacer width so the floating bar matches the PR column.
-    const rect = source.getBoundingClientRect();
-    const width = Math.max(rect.width, bar?.offsetWidth || 0);
-    if (width < 40) return null;
-    return {
-      left: Math.round(rect.left),
-      width: Math.round(width),
-    };
+  function getDock() {
+    return document.getElementById(DOCK_ID);
   }
 
-  function syncFloatingMetrics(bar) {
-    const top = headerOffset();
-    bar.style.setProperty('--prs-top', `${top}px`);
+  function getPinnedHost() {
+    return document.getElementById(PINNED_ID);
+  }
 
-    // Match GitHub content column padding so the strip lines up with the page.
-    const dock = measureDockRect();
-    if (dock) {
-      bar.style.setProperty('--prs-inline-pad', `${Math.max(12, dock.left)}px`);
-    } else {
-      bar.style.setProperty('--prs-inline-pad', '16px');
+  function isVisible(el) {
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
     }
+    return true;
   }
 
-  function applyFloatingLayout(stuck) {
-    const bar = getBar();
-    const shell = getShell();
-    const spacer = document.getElementById(SPACER_ID);
-    if (!bar || !shell || !spacer) return;
+  /**
+   * GitHub stacks several sticky layers (global bar, repo header, the PR
+   * sticky header, notification shelves) and which ones exist depends on the
+   * UI variant being served. Collect every plausible one and keep those the
+   * browser actually reports as fixed or sticky.
+   */
+  const HEADER_SELECTORS = [
+    '.AppHeader',
+    'header.AppHeader',
+    '.AppHeader-globalBar',
+    '[data-testid="global-bar"]',
+    '.js-header-wrapper > header',
+    'header[role="banner"]',
+    '#repository-container-header',
+    '.gh-header-sticky',
+    '[data-testid="sticky-header"]',
+    '.js-notification-shelf',
+  ];
 
-    if (stuck) {
-      if (!isStuck) {
-        const height = Math.max(bar.offsetHeight, 36);
-        spacer.style.height = `${height}px`;
-      }
-
-      isStuck = true;
-      bar.classList.add('prs-stuck');
-      shell.classList.add('prs-shell-stuck');
-      syncFloatingMetrics(bar);
-
-      // Reparent to <body> so ancestor overflow/transform can't clip fixed.
-      if (bar.parentElement !== document.body) {
-        document.body.appendChild(bar);
-      }
-    } else {
-      isStuck = false;
-      bar.classList.remove('prs-stuck');
-      shell.classList.remove('prs-shell-stuck');
-      spacer.style.height = '0px';
-      bar.style.removeProperty('--prs-inline-pad');
-      if (bar.parentElement !== shell) {
-        shell.appendChild(bar);
+  /** Records an element if the browser says it can pin to the top. */
+  function considerCandidate(found, el, style) {
+    if (style.position === 'fixed') {
+      found.set(el, null);
+      return true;
+    }
+    if (style.position === 'sticky') {
+      // `top: auto` means it scrolls away like a normal element, so it can
+      // never pin. Any resolved offset can, including a second layer that
+      // parks below the global bar.
+      const stickTop = parseFloat(style.top);
+      if (Number.isFinite(stickTop)) {
+        found.set(el, stickTop);
+        return true;
       }
     }
+    return false;
   }
 
-  function updateStuckState() {
-    const sentinel = document.getElementById(SENTINEL_ID);
-    if (!sentinel || !settings.showStickyBar) return;
+  /**
+   * Hit-tests straight down the top edge of the viewport to find pinned banners
+   * that no selector knows about. GitHub ships several header variants and adds
+   * shelves and sub-headers at will, so the class names are treated as a hint
+   * rather than the source of truth.
+   */
+  function discoverPinnedLayers(found, watched) {
+    const viewport = document.documentElement.clientWidth;
+    const columns = [Math.round(viewport / 2), Math.round(viewport * 0.12)];
 
-    const top = headerOffset();
-    const rect = sentinel.getBoundingClientRect();
-    const shouldStick = rect.top <= top;
-    if (shouldStick !== isStuck || (shouldStick && getBar()?.parentElement !== document.body)) {
-      applyFloatingLayout(shouldStick);
-    } else if (shouldStick) {
-      const bar = getBar();
-      if (bar) syncFloatingMetrics(bar);
-    }
-  }
-
-  function ensureMountPoint() {
-    let shell = document.getElementById(SHELL_ID);
-    let bar = getBar();
-
-    if (shell && bar) {
-      watchStuck();
-      return bar;
-    }
-
-    shell = document.createElement('div');
-    shell.id = SHELL_ID;
-
-    const sentinel = document.createElement('div');
-    sentinel.id = SENTINEL_ID;
-    sentinel.setAttribute('aria-hidden', 'true');
-
-    const spacer = document.createElement('div');
-    spacer.id = SPACER_ID;
-    spacer.setAttribute('aria-hidden', 'true');
-
-    bar = document.createElement('div');
-    bar.id = ROOT_ID;
-    bar.setAttribute('role', 'region');
-    bar.setAttribute('aria-label', 'PR Signal');
-
-    shell.append(sentinel, spacer, bar);
-
-    const anchors = [
-      '#discussion_bucket',
-      '.js-discussion',
-      '[data-testid="pull-request-conversation"]',
-      '.gh-header-meta',
-      '#partial-discussion-header',
-      'main .pull-discussion-timeline',
-      'main',
-    ];
-
-    for (const sel of anchors) {
-      const anchor = document.querySelector(sel);
-      if (anchor) {
-        if (sel === '.gh-header-meta' || sel === '#partial-discussion-header') {
-          anchor.insertAdjacentElement('afterend', shell);
-        } else {
-          anchor.insertAdjacentElement('afterbegin', shell);
+    let y = 1;
+    for (let depth = 0; depth < 3 && y < MAX_HEADER_HEIGHT; depth++) {
+      let bottom = y;
+      for (const x of columns) {
+        for (const el of document.elementsFromPoint(x, y)) {
+          if (el === document.body || el === document.documentElement) break;
+          if (el.closest(`#${PINNED_ID}, #${SHELL_ID}`)) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.bottom <= bottom || rect.height < 20) continue;
+          if (rect.width < viewport * 0.6) continue;
+          watched.add(el);
+          const style = getComputedStyle(el);
+          if (considerCandidate(found, el, style)) bottom = rect.bottom;
         }
-        watchStuck();
-        return bar;
+      }
+      if (bottom <= y) break;
+      y = bottom + 1;
+    }
+  }
+
+  function refreshHeaderCandidates(force = false) {
+    // Resolving candidates reads computed styles, so rebuild a few times a
+    // second at most even though GitHub mutates the DOM constantly.
+    const now = performance.now();
+    if (!force && now - headerCandidatesAt < 300) return;
+    headerCandidatesAt = now;
+    headerRefreshForced = false;
+
+    const found = new Map();
+    const watched = new Set();
+    for (const sel of HEADER_SELECTORS) {
+      for (const el of document.querySelectorAll(sel)) {
+        watched.add(el);
+        considerCandidate(found, el, getComputedStyle(el));
       }
     }
+    discoverPinnedLayers(found, watched);
 
-    document.body.prepend(shell);
-    watchStuck();
-    return bar;
+    headerCandidates = [...found].map(([el, stickTop]) => ({ el, stickTop }));
+    headerCandidatesStale = false;
+    watchHeaderAttributes(watched);
   }
 
-  function watchStuck() {
-    const sentinel = document.getElementById(SENTINEL_ID);
-    if (!sentinel) return;
-
-    stuckObserver?.disconnect();
-    stuckObserver = new IntersectionObserver(
-      () => updateStuckState(),
-      { threshold: [0, 1], rootMargin: `-${headerOffset()}px 0px 0px 0px` },
-    );
-    stuckObserver.observe(sentinel);
-    updateStuckState();
+  /**
+   * GitHub flips headers between sticky and static with class and style writes.
+   * Those produce no childList mutation and no scroll, so without watching the
+   * header elements directly the strip would keep an offset measured against
+   * the previous layout until something else happened to nudge it. Everything
+   * header-shaped is watched, not just what is pinned right now, so an element
+   * that becomes sticky is noticed too.
+   */
+  function watchHeaderAttributes(watched) {
+    if (!headerAttrObserver) {
+      headerAttrObserver = new MutationObserver(() => {
+        headerRefreshForced = true;
+        scheduleLayout();
+      });
+    }
+    headerAttrObserver.disconnect();
+    for (const el of watched) {
+      headerAttrObserver.observe(el, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden'],
+      });
+    }
   }
+
+  /**
+   * Lowest edge of the header stack currently pinned to the top of the
+   * viewport. GitHub layers several of these, so the stack is accumulated
+   * from y=0 downwards and only contiguous layers count — a sticky element
+   * that merely happens to be scrolling past the top is ignored. Returns 0
+   * when nothing is pinned, so the bar hugs the viewport rather than floating
+   * below an imaginary header.
+   */
+  function measureHeaderBottom() {
+    // A header attribute change or a dropped element is a strong signal and
+    // rebuilds immediately; general page churn only marks the cache stale and
+    // is subject to the rebuild throttle. Ageing out covers anything missed.
+    const age = performance.now() - headerCandidatesAt;
+    if (headerRefreshForced || age > 400) refreshHeaderCandidates(true);
+    else if (headerCandidatesStale) refreshHeaderCandidates();
+
+    const pinned = [];
+    for (const { el, stickTop } of headerCandidates) {
+      if (!el.isConnected) {
+        headerRefreshForced = true;
+        continue;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.height < 20 || rect.width < 120 || rect.bottom <= 0) continue;
+      // A sticky layer is only pinned once it has reached its own offset.
+      if (stickTop !== null && rect.top > stickTop + 1) continue;
+      if (!isVisible(el)) continue;
+      pinned.push(rect);
+    }
+
+    let bottom = 0;
+    for (let pass = 0; pass < pinned.length; pass++) {
+      let grew = false;
+      for (const rect of pinned) {
+        if (rect.top <= bottom + STICK_SLACK && rect.bottom > bottom) {
+          bottom = rect.bottom;
+          grew = true;
+        }
+      }
+      if (!grew) break;
+    }
+
+    // Kept fractional: rounding down leaves a hairline of page background
+    // between the header and the strip on fractional-DPI layouts.
+    return Math.min(Math.round(bottom * 100) / 100, MAX_HEADER_HEIGHT);
+  }
+
+  /**
+   * Keep the full-bleed strip's content on the same x-axis as the docked card.
+   * Measuring the docked row rather than the shell accounts for the card's own
+   * border and padding, so the two states line up exactly.
+   */
+  function syncInsets(host) {
+    const dock = getDock();
+    const source = dock?.querySelector('.prs-row') || getShell();
+    if (!source) return;
+
+    const rect = source.getBoundingClientRect();
+    if (rect.width < 40) return;
+
+    const viewport = document.documentElement.clientWidth;
+    const left = Math.max(12, Math.round(rect.left * 100) / 100);
+    const right = Math.max(12, Math.round((viewport - rect.right) * 100) / 100);
+
+    if (left !== lastPadLeft) {
+      host.style.setProperty('--prs-pad-left', `${left}px`);
+      lastPadLeft = left;
+    }
+    if (right !== lastPadRight) {
+      host.style.setProperty('--prs-pad-right', `${right}px`);
+      lastPadRight = right;
+    }
+  }
+
+  function setRevealed(host, next) {
+    if (next === revealed) return;
+    revealed = next;
+    host.classList.toggle('prs-revealed', next);
+    host.toggleAttribute('inert', !next);
+    host.setAttribute('aria-hidden', String(!next));
+  }
+
+  function updateLayout() {
+    const host = getPinnedHost();
+    const dock = getDock();
+    if (!host || !dock) return;
+
+    const headerBottom = measureHeaderBottom();
+    if (headerBottom !== lastTop) {
+      host.style.setProperty('--prs-top', `${headerBottom}px`);
+      lastTop = headerBottom;
+    }
+
+    const rect = dock.getBoundingClientRect();
+    const dockUsable = rect.width > 0 && rect.height > 0;
+
+    let next = revealed;
+    if (!revealed && rect.bottom <= headerBottom + REVEAL_AT) next = true;
+    else if (revealed && rect.bottom >= headerBottom + HIDE_AT) next = false;
+    if (!dockUsable || !settings.showStickyBar) next = false;
+
+    if (next) syncInsets(host);
+    setRevealed(host, next);
+  }
+
+  function scheduleLayout() {
+    if (layoutFrame) return;
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = 0;
+      updateLayout();
+    });
+  }
+
+  /* ----------------------------------------------------------------- mount */
+
+  const ANCHORS = [
+    { selector: '#discussion_bucket', mode: 'afterbegin' },
+    { selector: '.js-discussion', mode: 'afterbegin' },
+    { selector: '[data-testid="pull-request-conversation"]', mode: 'afterbegin' },
+    { selector: '.gh-header-meta', mode: 'afterend' },
+    { selector: '#partial-discussion-header', mode: 'afterend' },
+    { selector: 'main .pull-discussion-timeline', mode: 'afterbegin' },
+    { selector: 'main', mode: 'afterbegin' },
+  ];
+
+  function findAnchor() {
+    for (const anchor of ANCHORS) {
+      const el = document.querySelector(anchor.selector);
+      if (el) return { el, mode: anchor.mode };
+    }
+    return null;
+  }
+
+  function isPlacedAt(shell, anchor) {
+    if (anchor.mode === 'afterend') return anchor.el.nextElementSibling === shell;
+    return anchor.el.firstElementChild === shell;
+  }
+
+  /**
+   * GitHub replaces whole subtrees on soft navigation, so the shell is
+   * re-anchored whenever it drifts away from the best available anchor rather
+   * than only on first render.
+   */
+  function ensureDock() {
+    let shell = getShell();
+    if (shell && !shell.isConnected) {
+      shell.remove();
+      shell = null;
+    }
+
+    if (!shell) {
+      shell = document.createElement('div');
+      shell.id = SHELL_ID;
+
+      const dock = document.createElement('div');
+      dock.id = DOCK_ID;
+      dock.className = 'prs-bar prs-bar--dock';
+      dock.setAttribute('role', 'region');
+      dock.setAttribute('aria-label', 'PR Signal');
+      shell.append(dock);
+
+      dockResizeObserver?.disconnect();
+      dockResizeObserver = new ResizeObserver(scheduleLayout);
+      dockResizeObserver.observe(shell);
+    }
+
+    const anchor = findAnchor();
+    if (anchor && !isPlacedAt(shell, anchor)) {
+      anchor.el.insertAdjacentElement(anchor.mode === 'afterend' ? 'afterend' : 'afterbegin', shell);
+      lastPadLeft = -1;
+      lastPadRight = -1;
+    } else if (!anchor && !shell.isConnected) {
+      document.body.prepend(shell);
+    }
+
+    return getDock();
+  }
+
+  function ensurePinnedHost() {
+    let host = getPinnedHost();
+    if (host && !host.isConnected) {
+      host.remove();
+      host = null;
+    }
+
+    if (!host) {
+      host = document.createElement('div');
+      host.id = PINNED_ID;
+      host.className = 'prs-pinned';
+      host.setAttribute('aria-hidden', 'true');
+      host.setAttribute('inert', '');
+
+      const bar = document.createElement('div');
+      bar.id = PINNED_BAR_ID;
+      bar.className = 'prs-bar prs-bar--pinned';
+      bar.setAttribute('role', 'region');
+      bar.setAttribute('aria-label', 'PR Signal (pinned)');
+      host.append(bar);
+
+      revealed = false;
+      lastTop = -1;
+      lastPadLeft = -1;
+      lastPadRight = -1;
+    }
+
+    if (host.parentElement !== document.body) {
+      document.body.append(host);
+    }
+
+    return host;
+  }
+
+  /* ---------------------------------------------------------------- render */
 
   function shortHost(url) {
     try {
       const u = new URL(url);
       const host = u.hostname.replace(/^www\./, '');
       const path = u.pathname === '/' ? '' : u.pathname.replace(/\/$/, '');
-      const compact = path && path.length < 28 ? `${host}${path}` : host;
-      return compact;
+      return path && path.length < 28 ? `${host}${path}` : host;
     } catch {
       return url;
     }
@@ -427,42 +649,43 @@
     return '';
   }
 
+  function labelForStatus(status) {
+    if (status === 'good') return 'Looks good';
+    if (status === 'bad') return 'Needs attention';
+    if (status === 'warn') return 'Has nits';
+    return status;
+  }
+
+  function escapeHtml(value) {
+    return String(value)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  function escapeAttr(value) {
+    return escapeHtml(value).replaceAll("'", '&#39;');
+  }
+
   function resultSignature(result) {
     return JSON.stringify({
       deployUrl: result.deployUrl,
       greptile: result.greptile,
-      hiddenCount: result.hiddenCount,
+      deployCount: result.deployCount,
       showHidden,
       expanded,
     });
   }
 
-  function renderStickyBar(result) {
-    if (!settings.showStickyBar) {
-      cleanupShellOnly();
-      return;
-    }
-
-    const signature = resultSignature(result);
-    const bar = ensureMountPoint();
-
-    if (signature === lastSignature && getBar()) {
-      bar.classList.toggle('prs-expanded', expanded);
-      updateStuckState();
-      return;
-    }
-    lastSignature = signature;
-    lastResult = result;
-
-    const { deployUrl, greptile, hiddenCount } = result;
+  function buildMarkup(result) {
+    const { deployUrl, greptile, deployCount } = result;
     const greptileText = greptile?.text || '';
     const klass = statusClass(greptile?.status);
     const externalIcon =
       '<svg class="prs-preview-icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M3.75 2h3.5a.75.75 0 0 1 0 1.5h-3.5a.25.25 0 0 0-.25.25v8.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-3.5a.75.75 0 0 1 1.5 0v3.5A1.75 1.75 0 0 1 12.25 14h-8.5A1.75 1.75 0 0 1 2 12.25v-8.5C2 2.784 2.784 2 3.75 2Zm6.5 0h3a.75.75 0 0 1 .75.75v3a.75.75 0 0 1-1.5 0V4.56L8.28 8.28a.75.75 0 0 1-1.06-1.06l3.72-3.72H10.25a.75.75 0 0 1 0-1.5Z"/></svg>';
 
-    bar.classList.toggle('prs-expanded', expanded);
-
-    bar.innerHTML = `
+    return `
       <div class="prs-row">
         ${
           deployUrl
@@ -486,15 +709,15 @@
         </div>
         <div class="prs-actions">
           ${
-            hiddenCount > 0
-              ? `<button type="button" class="prs-btn" data-prs-toggle-hidden>${
-                  showHidden ? 'Hide deploys' : `${hiddenCount} hidden`
+            deployCount > 0
+              ? `<button type="button" class="prs-btn" data-prs-action="toggle-hidden" aria-pressed="${showHidden}">${
+                  showHidden ? 'Hide deploys' : `${deployCount} hidden`
                 }</button>`
               : ''
           }
           ${
             greptileText
-              ? `<button type="button" class="prs-btn prs-btn--ghost" data-prs-toggle-expand aria-expanded="${expanded}">${
+              ? `<button type="button" class="prs-btn prs-btn--ghost" data-prs-action="toggle-expand" aria-expanded="${expanded}">${
                   expanded ? 'Less' : 'More'
                 }</button>`
               : ''
@@ -503,54 +726,55 @@
       </div>
       ${greptileText ? `<div class="prs-details">${escapeHtml(greptileText)}</div>` : ''}
     `;
-
-    bar.querySelector('[data-prs-toggle-hidden]')?.addEventListener('click', () => {
-      showHidden = !showHidden;
-      apply();
-    });
-
-    bar.querySelector('[data-prs-toggle-expand]')?.addEventListener('click', () => {
-      expanded = !expanded;
-      if (lastResult) {
-        lastSignature = '';
-        renderStickyBar(lastResult);
-      }
-    });
-
-    updateStuckState();
   }
 
-  function labelForStatus(status) {
-    if (status === 'good') return 'Looks good';
-    if (status === 'bad') return 'Needs attention';
-    if (status === 'warn') return 'Has nits';
-    return status;
+  function renderBars(result) {
+    if (!settings.showStickyBar) {
+      removeUi();
+      return;
+    }
+
+    const dock = ensureDock();
+    const host = ensurePinnedHost();
+    const pinnedBar = document.getElementById(PINNED_BAR_ID);
+    if (!dock || !pinnedBar) return;
+
+    lastResult = result;
+    hasSideEffects = true;
+
+    const signature = resultSignature(result);
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      const markup = buildMarkup(result);
+      dock.innerHTML = markup;
+      pinnedBar.innerHTML = markup;
+    }
+
+    dock.classList.toggle('prs-expanded', expanded);
+    pinnedBar.classList.toggle('prs-expanded', expanded);
+
+    if (!host.dataset.prsReady) {
+      host.dataset.prsReady = 'true';
+      // First paint happens before the reveal transition is armed, so the bar
+      // never slides in from a stale position on load.
+      requestAnimationFrame(() => {
+        host.classList.add('prs-animated');
+        updateLayout();
+      });
+    }
+
+    scheduleLayout();
   }
 
-  function escapeHtml(value) {
-    return String(value)
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;');
-  }
-
-  function escapeAttr(value) {
-    return escapeHtml(value).replaceAll("'", '&#39;');
-  }
+  /* ------------------------------------------------------------------ scan */
 
   function scan() {
-    const comments = getCommentNodes();
-    let deployUrl = null;
     let greptile = null;
-    let hiddenCount = 0;
+    let deployCount = 0;
     const deployCandidates = [];
 
-    for (const node of comments) {
-      const login = extractLogin(node);
-      const text = extractCommentText(node);
-      const hrefs = collectHrefs(node);
-      const urls = extractUrls(text, hrefs);
+    for (const node of getCommentNodes()) {
+      const { login, text, urls } = readComment(node);
       const isGreptile = loginMatches(login, settings.greptileLogins);
       const isDeploy = looksLikeDeployComment(login, text, urls);
 
@@ -561,10 +785,15 @@
       const best = pickBestDeployUrl(urls);
       if (best) deployCandidates.push({ url: best, score: scoreDeployUrl(best), isDeploy });
 
-      if (isDeploy && settings.hideDeployComments && !showHidden) {
+      // Counted whether or not they are currently hidden, so the toggle stays
+      // on screen and can put them back.
+      const manageable = isDeploy && settings.hideDeployComments;
+      if (manageable) deployCount += 1;
+
+      if (manageable && !showHidden) {
         node.classList.add(HIDDEN_CLASS);
         node.setAttribute(MARK, 'hidden');
-        hiddenCount += 1;
+        hasSideEffects = true;
       } else if (node.getAttribute(MARK) === 'hidden') {
         node.classList.remove(HIDDEN_CLASS);
         node.removeAttribute(MARK);
@@ -572,7 +801,7 @@
     }
 
     deployCandidates.sort((a, b) => b.score - a.score || (b.isDeploy ? 1 : 0) - (a.isDeploy ? 1 : 0));
-    deployUrl = deployCandidates[0]?.url || null;
+    let deployUrl = deployCandidates[0]?.url || null;
 
     // Fallback: GitHub deployment / environment links in the sidebar / header.
     if (!deployUrl) {
@@ -582,20 +811,36 @@
       deployUrl = pickBestDeployUrl(envLinks);
     }
 
-    return { deployUrl, greptile, hiddenCount };
+    return { deployUrl, greptile, deployCount };
   }
 
-  function cleanupShellOnly() {
-    stuckObserver?.disconnect();
-    stuckObserver = null;
-    getBar()?.remove();
+  /* --------------------------------------------------------------- cleanup */
+
+  function removeUi() {
+    dockResizeObserver?.disconnect();
+    dockResizeObserver = null;
+    headerAttrObserver?.disconnect();
+    headerCandidates = [];
+    headerCandidatesStale = true;
+    headerRefreshForced = true;
     getShell()?.remove();
-    isStuck = false;
+    getPinnedHost()?.remove();
+    revealed = false;
     lastSignature = '';
+    lastTop = -1;
+    lastPadLeft = -1;
+    lastPadRight = -1;
   }
 
+  /**
+   * Called on every mutation batch while off the Conversation tab, so it exits
+   * without touching the DOM once there is nothing left to undo.
+   */
   function cleanup() {
-    cleanupShellOnly();
+    if (!hasSideEffects) return;
+    hasSideEffects = false;
+
+    removeUi();
     document.querySelectorAll(`.${HIDDEN_CLASS}`).forEach((el) => {
       el.classList.remove(HIDDEN_CLASS);
       el.removeAttribute(MARK);
@@ -603,35 +848,90 @@
     lastResult = null;
   }
 
+  /* ------------------------------------------------------------- scheduling */
+
   function apply() {
     if (!settings.enabled || !isPrConversationPage()) {
       cleanup();
       return;
     }
-    const result = scan();
-    renderStickyBar(result);
+    renderBars(scan());
   }
 
-  function scheduleApply() {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(() => {
-      scheduled = false;
-      apply();
-    });
+  function scheduleApply(delay = 120) {
+    if (applyTimer) {
+      if (delay >= applyDelay) return;
+      clearTimeout(applyTimer);
+    }
+    applyDelay = delay;
+    applyTimer = setTimeout(() => {
+      applyTimer = 0;
+      applyDelay = Infinity;
+      requestAnimationFrame(apply);
+    }, delay);
+  }
+
+  function isOurs(node) {
+    if (!(node instanceof Element)) return false;
+    return Boolean(node.closest(`#${SHELL_ID}, #${PINNED_ID}`));
   }
 
   function startObserver() {
-    observer?.disconnect();
-    observer = new MutationObserver(scheduleApply);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    mutationObserver?.disconnect();
+    mutationObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (isOurs(record.target)) continue;
+        if (location.href !== lastUrl) {
+          onNavigate();
+          return;
+        }
+        // The Files tab is mutation-heavy; there is nothing to re-render there.
+        if (!isPrConversationPage()) return;
+        headerCandidatesStale = true;
+        scheduleApply();
+        scheduleLayout();
+        return;
+      }
+    });
+    mutationObserver.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  async function boot() {
-    await loadSettings();
-    apply();
-    startObserver();
+  function onNavigate() {
+    lastUrl = location.href;
+    showHidden = false;
+    expanded = false;
+    lastSignature = '';
+
+    // Tear down synchronously when leaving the Conversation tab, otherwise the
+    // strip is still painted for the frames it takes the re-render to settle.
+    if (!isPrConversationPage()) {
+      cleanup();
+      return;
+    }
+
+    refreshHeaderCandidates(true);
+    scheduleApply(0);
   }
+
+  /* -------------------------------------------------------------- listeners */
+
+  document.addEventListener('click', (event) => {
+    const target = event.target;
+    const button = target instanceof Element ? target.closest('[data-prs-action]') : null;
+    if (!button) return;
+
+    const action = button.getAttribute('data-prs-action');
+    if (action === 'toggle-hidden') {
+      showHidden = !showHidden;
+      lastSignature = '';
+      apply();
+    } else if (action === 'toggle-expand') {
+      expanded = !expanded;
+      lastSignature = '';
+      if (lastResult) renderBars(lastResult);
+    }
+    scheduleLayout();
+  });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
@@ -640,23 +940,49 @@
     }
     showHidden = false;
     expanded = false;
-    scheduleApply();
+    lastSignature = '';
+    scheduleApply(0);
   });
 
-  window.addEventListener('scroll', updateStuckState, { passive: true, capture: true });
-  window.addEventListener('resize', updateStuckState, { passive: true });
+  window.addEventListener('scroll', scheduleLayout, { passive: true, capture: true });
+  window.addEventListener(
+    'resize',
+    () => {
+      refreshHeaderCandidates(true);
+      lastPadLeft = -1;
+      lastPadRight = -1;
+      scheduleLayout();
+    },
+    { passive: true },
+  );
 
-  // GitHub soft-navigates between PR tabs.
-  let lastUrl = location.href;
+  // GitHub soft-navigates with a mix of Turbo, PJAX and its own soft-nav layer
+  // depending on which UI is served, so listen for all of them.
+  for (const type of [
+    'turbo:load',
+    'turbo:render',
+    'turbo:frame-load',
+    'pjax:end',
+    'soft-nav:end',
+    'soft-nav:success',
+  ]) {
+    document.addEventListener(type, onNavigate, true);
+  }
+  window.addEventListener('popstate', onNavigate);
+  window.addEventListener('pageshow', onNavigate);
+
+  // Backstop for history changes the page makes without firing an event we see.
   setInterval(() => {
-    if (location.href !== lastUrl) {
-      lastUrl = location.href;
-      showHidden = false;
-      expanded = false;
-      isStuck = false;
-      scheduleApply();
-    }
-  }, 500);
+    if (location.href !== lastUrl) onNavigate();
+  }, 400);
+
+  async function boot() {
+    for (const id of LEGACY_IDS) document.getElementById(id)?.remove();
+    await loadSettings();
+    refreshHeaderCandidates(true);
+    apply();
+    startObserver();
+  }
 
   boot();
 })();

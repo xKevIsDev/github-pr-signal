@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GitHub PR Signal",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Hide noisy deployment comments on GitHub PRs. Pin your deploy URL and Greptile summary at the top.",
   "permissions": ["storage"],
   "host_permissions": ["https://github.com/*"],

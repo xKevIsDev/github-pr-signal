@@ -1,24 +1,10 @@
-#prs-shell {
-  margin: 0 0 12px;
-}
+/* ------------------------------------------------------------------ shared */
 
-#prs-sentinel {
-  height: 1px;
-  margin: 0;
-  pointer-events: none;
-}
-
-#prs-spacer {
-  display: none;
-}
-
-#prs-sticky-bar {
-  --prs-top: 8px;
-  position: relative;
-  z-index: 90;
+.prs-bar {
   display: flex;
   flex-direction: column;
   gap: 0;
+  box-sizing: border-box;
   padding: 8px 10px;
   border: 1px solid var(--borderColor-default, #d0d7de);
   border-radius: 10px;
@@ -30,41 +16,94 @@
   font-size: 12px;
   line-height: 1.35;
   color: var(--fgColor-default, #1f2328);
-  transition:
-    padding 160ms ease,
-    box-shadow 160ms ease,
-    border-radius 160ms ease,
-    background 160ms ease;
 }
 
-[data-color-mode='dark'] #prs-sticky-bar,
-[data-color-mode='auto'][data-dark-theme*='dark'] #prs-sticky-bar {
+[data-color-mode='dark'] .prs-bar,
+[data-color-mode='auto'][data-dark-theme*='dark'] .prs-bar {
   background: color-mix(in srgb, var(--bgColor-muted, #161b22) 92%, transparent);
   border-color: var(--borderColor-default, #30363d);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
   color: var(--fgColor-default, #e6edf3);
 }
 
-/* Fixed flush under GitHub's header — full-bleed subheader strip */
-#prs-sticky-bar.prs-stuck {
-  position: fixed !important;
-  top: var(--prs-top, 0px) !important;
-  left: 0 !important;
-  right: 0 !important;
-  width: 100% !important;
-  z-index: 10000 !important;
-  padding: 7px var(--prs-inline-pad, 16px);
+/* ------------------------------------------------------------- docked card */
+
+#prs-shell {
+  margin: 0 0 12px;
+}
+
+.prs-bar--dock {
+  position: relative;
+  z-index: 1;
+}
+
+/* ------------------------------------------------------------- pinned strip */
+
+/*
+ * The strip lives in its own fixed host that is never re-parented. The host is
+ * offset to the bottom edge of GitHub's sticky header stack and clips its
+ * child, so the bar can slide out of view without ever overlapping the header.
+ */
+.prs-pinned {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  padding-bottom: 10px;
+  overflow: hidden;
+  pointer-events: none;
+  transform: translate3d(0, var(--prs-top, 0px), 0);
+}
+
+.prs-pinned.prs-animated {
+  transition: transform 140ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.prs-bar--pinned {
+  pointer-events: auto;
+  visibility: hidden;
+  opacity: 0;
+  transform: translate3d(0, -110%, 0);
+  padding-left: var(--prs-pad-left, 16px);
+  padding-right: var(--prs-pad-right, 16px);
+  padding-top: 7px;
+  padding-bottom: 7px;
   border-radius: 0;
   border-left: none;
   border-right: none;
   border-top: none;
-  margin: 0;
-  box-shadow: 0 1px 0 color-mix(in srgb, var(--borderColor-default, #30363d) 90%, transparent);
+  backdrop-filter: blur(14px) saturate(1.3);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  box-shadow: 0 6px 16px -12px rgba(27, 31, 36, 0.5);
 }
 
-#prs-shell.prs-shell-stuck #prs-spacer {
-  display: block;
+[data-color-mode='dark'] .prs-bar--pinned,
+[data-color-mode='auto'][data-dark-theme*='dark'] .prs-bar--pinned {
+  box-shadow: 0 8px 20px -14px rgba(0, 0, 0, 0.9);
 }
+
+.prs-pinned.prs-animated .prs-bar--pinned {
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.7, 0.3, 1),
+    opacity 160ms linear,
+    visibility 0s linear 220ms;
+}
+
+.prs-pinned.prs-revealed .prs-bar--pinned {
+  visibility: visible;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.prs-pinned.prs-animated.prs-revealed .prs-bar--pinned {
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.7, 0.3, 1),
+    opacity 120ms linear,
+    visibility 0s linear 0s;
+}
+
+/* --------------------------------------------------------------- bar layout */
 
 .prs-row {
   display: flex;
@@ -271,21 +310,14 @@
   word-break: break-word;
 }
 
-#prs-sticky-bar.prs-expanded:not(.prs-stuck) .prs-details,
-#prs-sticky-bar.prs-expanded .prs-details {
+.prs-bar.prs-expanded .prs-details {
   display: block;
 }
 
-#prs-sticky-bar.prs-stuck .prs-details {
-  display: none;
-}
-
-#prs-sticky-bar.prs-stuck.prs-expanded .prs-details {
-  display: block;
-}
-
-#prs-sticky-bar.prs-stuck .prs-summary {
-  max-width: 40vw;
+.prs-bar--pinned.prs-expanded .prs-details {
+  max-height: 38vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 @media (max-width: 900px) {
@@ -296,6 +328,20 @@
 
   .prs-preview {
     max-width: 46%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prs-pinned.prs-animated,
+  .prs-pinned.prs-animated .prs-bar--pinned,
+  .prs-pinned.prs-animated.prs-revealed .prs-bar--pinned {
+    transition: none;
+  }
+}
+
+@media print {
+  .prs-pinned {
+    display: none;
   }
 }
 
